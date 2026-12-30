@@ -234,6 +234,26 @@ static void test_pqc_v2_reveal(void)
     dogecoin_tx_in* in = vector_idx(txr->vin, 1);
     dogecoin_pqc_carrier_v2_part parsed;
     u_assert_true(dogecoin_pqc_carrier_v2_parse(in->script_sig, &parsed));
+    {
+        // every part must carry the same restore_index
+        uint8_t tag_out[4], commit_out[32];
+        uint8_t *x_pk = NULL, *x_sig = NULL;
+        size_t x_pk_len = 0, x_sig_len = 0;
+        dogecoin_pqc_carrier_v2_part other = parsed;
+        other.restore_index = 0;
+        cstring* other_ss = NULL;
+        u_assert_true(dogecoin_pqc_carrier_v2_scriptsig(&other, &other_ss));
+        cstring* original_ss = in->script_sig;
+        in->script_sig = other_ss;
+        u_assert_true(!dogecoin_pqc_carrier_v2_extract(txr, tag_out, &x_pk, &x_pk_len,
+                                                       &x_sig, &x_sig_len, commit_out));
+        in->script_sig = original_ss;
+        cstr_free(other_ss, true);
+        u_assert_true(dogecoin_pqc_carrier_v2_extract(txr, tag_out, &x_pk, &x_pk_len,
+                                                      &x_sig, &x_sig_len, commit_out));
+        dogecoin_free(x_pk);
+        dogecoin_free(x_sig);
+    }
     size_t sig_offset = (size_t)(parsed.signature - (const uint8_t*)in->script_sig->str);
     in->script_sig->str[sig_offset + 10] ^= 1;
     u_assert_true(!dogecoin_pqc_carrier_v2_verify(txc, txr, prevout->script_pubkey, 100, 1, 100, 2, actual_hash));

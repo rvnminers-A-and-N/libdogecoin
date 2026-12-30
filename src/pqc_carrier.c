@@ -397,7 +397,7 @@ dogecoin_bool dogecoin_pqc_carrier_v2_extract(
     *out_pk_len = 0; *out_sig_len = 0;
     dogecoin_pqc_carrier_v2_part parts[255];
     dogecoin_bool seen[255] = {0};
-    uint8_t tag8[8] = {0}, total = 0;
+    uint8_t tag8[8] = {0}, total = 0, restore_index = 0;
     uint16_t pk_len = 0, full_len = 0;
     size_t found = 0;
     for (size_t i = 0; i < txr->vin->len; ++i) {
@@ -408,9 +408,11 @@ dogecoin_bool dogecoin_pqc_carrier_v2_extract(
         if (!found) {
             memcpy(tag8, part.tag, 8);
             total = part.part_total; pk_len = part.pk_len; full_len = part.full_len;
+            restore_index = part.restore_index;
         }
         if (memcmp(tag8, part.tag, 8) || part.part_total != total ||
             part.pk_len != pk_len || part.full_len != full_len ||
+            part.restore_index != restore_index ||
             part.part_index >= total || seen[part.part_index])
             return false;
         seen[part.part_index] = true;
