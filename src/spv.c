@@ -266,8 +266,17 @@ static const unsigned int COMPLETED_WHEN_NUM_NODES_AT_SAME_HEIGHT = 2;
    client per algorithm family. */
 #define SPV_PQC_PENDING_TXC_RAW_MAX (100u * 1024u)
 
+/* Pending entries are keyed by (commitment, TX_C txid). Anyone can copy a
+   commitment output into another transaction, so the commitment alone does
+   not identify the TX_C a reveal belongs to; every v2 reveal input names
+   its TX_C by txid. */
+typedef struct spv_pqc_pending_key {
+    uint8_t commit[32];
+    uint8_t txid[32];
+} spv_pqc_pending_key_t;
+
 typedef struct spv_pqc_pending_commit {
-    uint8_t commit[32];           /* 32-byte commit hash - used as hash key */
+    spv_pqc_pending_key_t key;    /* hash key */
     dogecoin_pqc_algo_t algo;
     uint32_t txpos;
     uint32_t height;              /* block height where TX_C was seen */
@@ -284,24 +293,37 @@ static inline spv_pqc_pending_commit_t* spv_pqc_table(const dogecoin_spv_client*
     return client ? (spv_pqc_pending_commit_t*)client->pqc_pending_commits : NULL;
 }
 
-/* Helper: find pending commit by commit hash within this client's table. */
-static spv_pqc_pending_commit_t* spv_pqc_find_pending(dogecoin_spv_client* client, const uint8_t* commit) {
+/* Helper: find a pending commit by commitment and TX_C txid. With a NULL
+   txid, return the oldest entry for the commitment (legacy carriers, whose
+   reveal does not name its TX_C). */
+static spv_pqc_pending_commit_t* spv_pqc_find_pending(dogecoin_spv_client* client,
+                                                      const uint8_t* commit,
+                                                      const uint8_t* txid) {
     spv_pqc_pending_commit_t* head = spv_pqc_table(client);
-    spv_pqc_pending_commit_t* found = NULL;
+    spv_pqc_pending_commit_t *found = NULL, *tmp;
     if (!head || !commit) return NULL;
-    HASH_FIND(hh, head, commit, 32, found);
-    return found;
+    if (txid) {
+        spv_pqc_pending_key_t key;
+        memcpy(key.commit, commit, 32);
+        memcpy(key.txid, txid, 32);
+        HASH_FIND(hh, head, &key, sizeof(key), found);
+        return found;
+    }
+    HASH_ITER(hh, head, found, tmp) {
+        if (!memcmp(found->key.commit, commit, 32)) return found;
+    }
+    return NULL;
 }
 
 /* Helper: add pending commit to this client's hash table. De-duplicates by
-   commit hash and enforces SPV_PQC_PENDING_MAX via LRU eviction of the
+   (commitment, TX_C txid) and enforces SPV_PQC_PENDING_MAX via LRU eviction of the
    oldest insertion (uthash's iteration order is insertion order). */
 static void spv_pqc_add_pending(dogecoin_spv_client* client, spv_pqc_pending_commit_t* entry) {
     if (!client || !entry) return;
     spv_pqc_pending_commit_t* head = spv_pqc_table(client);
-    /* Replace existing entry with the same commit hash to avoid stale state. */
+    /* Replace an existing entry for the same TX_C to avoid stale state. */
     spv_pqc_pending_commit_t* existing = NULL;
-    if (head) HASH_FIND(hh, head, entry->commit, 32, existing);
+    if (head) HASH_FIND(hh, head, &entry->key, sizeof(entry->key), existing);
     if (existing) {
         HASH_DEL(head, existing);
         if (existing->txc_raw) dogecoin_free(existing->txc_raw);
@@ -320,7 +342,7 @@ static void spv_pqc_add_pending(dogecoin_spv_client* client, spv_pqc_pending_com
         if (oldest->txc_raw) dogecoin_free(oldest->txc_raw);
         dogecoin_free(oldest);
     }
-    HASH_ADD(hh, head, commit, 32, entry);
+    HASH_ADD(hh, head, key, sizeof(entry->key), entry);
     client->pqc_pending_commits = head;
 }
 
@@ -350,7 +372,9 @@ static int spv_pqc_buffer_pending(dogecoin_spv_client* client,
     if (!entry) return 0;
     entry->txc_raw = dogecoin_malloc(tx_raw_len);
     if (!entry->txc_raw) { dogecoin_free(entry); return 0; }
-    memcpy(entry->commit, commit, 32);
+    memcpy(entry->key.commit, commit, 32);
+    sha256_raw(tx_raw, tx_raw_len, entry->key.txid);
+    sha256_raw(entry->key.txid, 32, entry->key.txid);
     entry->algo = algo;
     entry->txpos = txpos;
     entry->height = height;
@@ -403,14 +427,16 @@ static cstring* spv_pqc_wallet_prevout_script(dogecoin_spv_client* client,
                         prevout->script_pubkey->len);
 }
 
-static void spv_pqc_v2_process_reveal(dogecoin_spv_client* client,
-                                      const dogecoin_tx* txr,
-                                      uint32_t height, uint32_t position)
+/* Returns true when the reveal matched a pending TX_C and verified. */
+static dogecoin_bool spv_pqc_v2_process_reveal(dogecoin_spv_client* client,
+                                               const dogecoin_tx* txr,
+                                               uint32_t height, uint32_t position)
 {
     uint8_t tag[4], commitment[32], *pk = NULL, *sig = NULL;
     size_t pk_len = 0, sig_len = 0;
+    dogecoin_bool verified = false;
     if (!dogecoin_pqc_carrier_v2_extract(txr, tag, &pk, &pk_len, &sig, &sig_len, commitment))
-        return;
+        return false;
 
     dogecoin_pqc_algo_t algo;
     const char* label;
@@ -429,7 +455,11 @@ static void spv_pqc_v2_process_reveal(dogecoin_spv_client* client,
         goto cleanup;
     }
 
-    spv_pqc_pending_commit_t* pending = spv_pqc_find_pending(client, commitment);
+    /* v2_verify requires every TX_R input to spend TX_C, so the first
+       input names the TX_C this reveal belongs to. */
+    const dogecoin_tx_in* first_in = vector_idx(txr->vin, 0);
+    spv_pqc_pending_commit_t* pending =
+        first_in ? spv_pqc_find_pending(client, commitment, first_in->prevout.hash) : NULL;
     if (!pending || pending->algo != algo) {
         if (client->nodegroup && client->nodegroup->log_write_cb)
             client->nodegroup->log_write_cb("[%s-v2] Reveal not verified: no matching TX_C at height=%u txpos=%u\n",
@@ -447,7 +477,7 @@ static void spv_pqc_v2_process_reveal(dogecoin_spv_client* client,
     dogecoin_tx* txc = dogecoin_tx_new();
     cstring* prev_script = NULL;
     size_t consumed = 0;
-    dogecoin_bool verified = false, verification_attempted = false;
+    dogecoin_bool verification_attempted = false;
     if (txc && dogecoin_tx_deserialize(pending->txc_raw, pending->txc_raw_len, txc, &consumed) &&
         consumed == pending->txc_raw_len && txc->vin && txc->vin->len) {
         prev_script = spv_pqc_wallet_prevout_script(client, txc, pending->height);
@@ -488,6 +518,7 @@ static void spv_pqc_v2_process_reveal(dogecoin_spv_client* client,
 cleanup:
     if (pk) dogecoin_free(pk);
     if (sig) dogecoin_free(sig);
+    return verified;
 }
 
 #if defined(USE_TESTS)
@@ -529,8 +560,7 @@ dogecoin_bool dogecoin_spv_test_pqc_v2_pair(
                                            "pqc-test");
     cstr_free(raw, true);
     if (!buffered) return false;
-    spv_pqc_v2_process_reveal(client, txr, txr_height, txr_position);
-    return spv_pqc_find_pending(client, commitment) == NULL;
+    return spv_pqc_v2_process_reveal(client, txr, txr_height, txr_position);
 }
 #endif
 
@@ -1551,7 +1581,7 @@ void dogecoin_net_spv_post_cmd(dogecoin_node *node, dogecoin_p2p_msg_hdr *hdr, s
                             utils_bin_to_hex((unsigned char*)carrier_sig, sig_prefix_len, sig_prefix_hex);
 
                             /* Cross-validate: O(1) hash table lookup for matching OP_RETURN commitment */
-                            spv_pqc_pending_commit_t* matched_entry = spv_pqc_find_pending(client, computed_commit);
+                            spv_pqc_pending_commit_t* matched_entry = spv_pqc_find_pending(client, computed_commit, NULL);
                             dogecoin_bool matched = (matched_entry != NULL && matched_entry->algo == carrier_algo);
                             uint32_t matched_txpos = 0;
                             uint8_t* matched_txc_raw = NULL;

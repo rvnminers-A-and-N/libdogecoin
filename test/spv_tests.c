@@ -148,6 +148,34 @@ void test_spv_pqc_v2_wallet_reveal(void)
                                                 101, 2, 102, 3));
     dogecoin_spv_client_free(client);
 
+    /* A copy of TX_C's commitment output in another transaction must not
+       displace TX_C, whichever of the two is seen first. */
+    uint8_t copied_commit[32];
+    u_assert_true(dogecoin_tx_extract_dilithium2_commit(txc, copied_commit));
+    dogecoin_tx* copy = dogecoin_tx_new();
+    dogecoin_tx_in* copy_in = dogecoin_tx_in_new();
+    copy_in->script_sig = cstr_new_sz(0);
+    memset(copy_in->prevout.hash, 0x77, sizeof(copy_in->prevout.hash));
+    u_assert_true(vector_add(copy->vin, copy_in));
+    u_assert_true(dogecoin_tx_add_dilithium2_commit(copy, copied_commit));
+    client = dogecoin_spv_client_new(&dogecoin_chainparams_main,
+                                     false, true, false, false, 1, NULL);
+    u_assert_true(client != NULL);
+    u_assert_true(!dogecoin_spv_test_pqc_v2_pair(client, wallet, txc, parent,
+                                                 101, 2, 101, 3));
+    u_assert_true(dogecoin_spv_test_pqc_v2_pair(client, wallet, copy, txr,
+                                                101, 9, 102, 3));
+    dogecoin_spv_client_free(client);
+    client = dogecoin_spv_client_new(&dogecoin_chainparams_main,
+                                     false, true, false, false, 1, NULL);
+    u_assert_true(client != NULL);
+    u_assert_true(!dogecoin_spv_test_pqc_v2_pair(client, wallet, copy, parent,
+                                                 101, 1, 101, 3));
+    u_assert_true(dogecoin_spv_test_pqc_v2_pair(client, wallet, txc, txr,
+                                                101, 2, 102, 3));
+    dogecoin_spv_client_free(client);
+    dogecoin_tx_free(copy);
+
     dogecoin_wallet* incomplete_wallet = spv_test_wallet_new();
     client = dogecoin_spv_client_new(&dogecoin_chainparams_main,
                                      false, true, false, false, 1, NULL);
