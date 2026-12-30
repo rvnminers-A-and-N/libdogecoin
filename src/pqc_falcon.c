@@ -290,7 +290,15 @@ dogecoin_bool dogecoin_falcon512_verify(const uint8_t* pk, size_t pk_len,
                                         const uint8_t* msg, size_t msg_len,
                                         const uint8_t* sig, size_t sig_len)
 {
-    if (!pk || !msg || !sig) {
+    if (!pk || !msg || !sig || !sig_len) {
+        return false;
+    }
+
+    /* liboqs also accepts the compressed signature zero-padded to the
+       padded-Falcon length. A variable-length signature always ends in a
+       nonzero byte (it holds the terminating bit of the last coefficient),
+       so rejecting a trailing zero leaves one encoding per signature. */
+    if (sig[sig_len - 1] == 0) {
         return false;
     }
 

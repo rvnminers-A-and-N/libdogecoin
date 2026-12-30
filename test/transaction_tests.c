@@ -1227,6 +1227,14 @@ void test_transaction()
         u_assert_true(!dogecoin_falcon512_verify(pk, pk_len, msg, sizeof msg, bad_sig, sig_len));
         free(bad_sig);
         u_assert_true(!dogecoin_falcon512_verify(pk, pk_len - 1, msg, sizeof msg, sig, sig_len));
+        // the same signature zero-padded to the padded-Falcon length is a
+        // second encoding of it and must be rejected
+        u_assert_true(sig[sig_len - 1] != 0);
+        if (sig_len < 666) {
+            uint8_t padded[666] = {0};
+            memcpy(padded, sig, sig_len);
+            u_assert_true(!dogecoin_falcon512_verify(pk, pk_len, msg, sizeof msg, padded, sizeof padded));
+        }
     }
 
     // compute commit = SHA256(pk||sig)
